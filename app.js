@@ -111,6 +111,16 @@
     return saveCatalogue([...state.catalogue, restored], state.catalogueTrash.filter((entry) => entry !== item));
   }
 
+  function permanentlyDeleteCatalogue(id) {
+    const item = state.catalogueTrash.find((entry) => entry.id === id && entry.source !== "excel");
+    if (!item) {
+      alert(t("cataloguePurgeUnavailable"));
+      return false;
+    }
+    if (!confirm(`${t("cataloguePurgeConfirm")}\n\n${item.title}`)) return false;
+    return saveCatalogue(state.catalogue, state.catalogueTrash.filter((entry) => entry !== item));
+  }
+
   function validateCatalogue(entries) {
     if (!Array.isArray(entries) || entries.some((item) =>
       !item || !Number.isFinite(item.id) || typeof item.title !== "string" ||
@@ -539,6 +549,19 @@
   }
 
   function currentMaterialSelection(row) {
+    if (row.layer === "Opaque" && row.category === "Main layer" && row.materialType === "Concrete" &&
+        row.material === "Concrete in situ low carbon" && row.country === "Spain" &&
+        row.oneClickMaterial?.startsWith("Pozzolanic cement, CEM IV/B (P) 32.5 N (CEMEX") &&
+        !window.calc.findMaterial(state.materials, row.material, row.country, row)) {
+      const replacement = state.materials.find((m) => m.materialId === "O_ML_07" && m.epdNumber === "EPD-IES-0006548_003");
+      if (replacement) {
+        const oldConversion = row.conversionInputs?.[3];
+        const density = oldConversion?.density ?? CONVERSION_DEFS.find((def) => def.id === 3).fixedFields[0].value;
+        return { ...row, oneClickMaterial: replacement.oneClickMaterial,
+          thickness: row.thickness ?? oldConversion?.thickness,
+          quantity: row.quantity == null ? null : row.quantity / density };
+      }
+    }
     if (row.layer === "Shading" && row.category === "Shading" && row.materialType === "Textile" &&
         row.material === "Textile" && row.oneClickMaterial) {
       const matches = state.materials.filter((material) => ["S_SH_06", "S_SH_12"].includes(material.materialId) &&
@@ -584,8 +607,19 @@
     const reference = shadingReferenceThickness(row,material);
     const thicknessRatio = thicknessScaled ? reference > 0 && thickness > 0 ? thickness/reference : null : 1;
     const thicknessError = thicknessScaled && thicknessRatio == null ? "shadingThicknessReferenceRequired" : null;
-    const gwpA1A3 = gwpPerDeclaredUnit != null && hasQuantity && holesValid && thicknessRatio != null
-      ? gwpPerDeclaredUnit * quantity * solidFraction * thicknessRatio : null;
+    let reinforcementGwp = 0;
+    let reinforcementError = null;
+    if (quantity > 0 && material?.reinforcementKgPerM3 != null) {
+      const massConversion = material.unit === "kg" && material.conversionNumbers?.includes(3)
+        ? CONVERSION_DEFS.find((def) => def.id === 3) : null;
+      const density = massConversion ? conversionValuesForRow(massConversion, row).density : material.density;
+      const volume = material.unit === "m3" ? quantity
+        : material.unit === "kg" && density > 0 && Number.isFinite(density) ? quantity / density : null;
+      if (volume == null) reinforcementError = "quantityDefaultUnavailable";
+      else reinforcementGwp = material.reinforcementKgPerM3 * material.reinforcementGwpPerKg * volume;
+    }
+    const gwpA1A3 = gwpPerDeclaredUnit != null && hasQuantity && holesValid && thicknessRatio != null && !reinforcementError
+      ? gwpPerDeclaredUnit * quantity * solidFraction * thicknessRatio + reinforcementGwp : null;
     const biogenicCarbon = Number.isFinite(material?.biogenicCarbon) && hasQuantity && holesValid && thicknessRatio != null
       ? material.biogenicCarbon * quantity * solidFraction * thicknessRatio : null;
     const massMaterial = appliedConcrete ? { ...material, density: appliedConcrete.density } : material;
@@ -594,9 +628,16 @@
       (thicknessScaled && material.unit !== "m2" ? thicknessRatio : 1);
     const gwpA4 = null;
     const total = gwpA1A3 || 0;
-    return { material, thickness, ...quantityState, error: !holesValid ? "shadingHolesInvalid" : thicknessError || quantityState.error,
+    return { material, thickness, ...quantityState, error: !holesValid ? "shadingHolesInvalid" : thicknessError || quantityState.error || reinforcementError,
       materialFactor: holesValid && thicknessRatio != null ? solidFraction * thicknessRatio : null,
       gwpPerDeclaredUnit, gwpA1A3, biogenicCarbon, mass, gwpA4, total };
+  }
+
+  function displayedMaterialDetails(material) {
+    const details = material?.materialDetails;
+    if (material?.reinforcementKgPerM3 == null) return details ?? "-";
+    const note = t("reinforcementAssumption").replace("{mass}", material.reinforcementKgPerM3);
+    return details ? `${details} · ${note}` : note;
   }
 
   function priceForRow(row, derived = rowDerived(row)) {
@@ -1188,7 +1229,7 @@
           throw new Error(t("calculatorDraftInvalid"));
         }
         state.rows = draft.rows.map((row) => ({
-          ...row, id: state.nextRowId++, layer:row.layer ?? "", category:row.category ?? "",
+          ...currentMaterialSelection(row), id: state.nextRowId++, layer:row.layer ?? "", category:row.category ?? "",
           materialType:row.materialType ?? "", material:row.material ?? "", country:row.country ?? "",
         }));
         state.functionalUnitArea = draft.functionalUnitArea;
@@ -1623,7 +1664,7 @@
         <td><select data-row="${row.id}" data-field="materialType" aria-label="${t("materialType")}" title="${escapeHtml(row.materialType || t("selectMaterialType"))}" ${row.category ? "" : "disabled"}>${materialTypeOptions}</select></td>
         <td><select class="material-class-select" data-row="${row.id}" data-field="material" aria-label="${t("material")}" title="${escapeHtml(row.material || t("selectMaterial"))}" ${row.materialType ? "" : "disabled"}>${SELECTED_CLASS_OPTION}${materialOptions}</select></td>
         <td>${escapeHtml(d.material?.unit || "-")}</td>
-        <td class="material-text"><div class="calc-cell-text" tabindex="0">${escapeHtml(d.material?.materialDetails || "-")}</div></td>
+        <td class="material-text"><div class="calc-cell-text" tabindex="0">${escapeHtml(displayedMaterialDetails(d.material))}</div></td>
         <td class="qty-cell ${d.automatic && d.material?.unit !== "m2" ? "qty-cell--automatic" : ""} ${conversionNeeded ? "qty-cell--conversion-needed" : ""}" ${conversionNeeded ? `title="${t("conversionNeeded")}"` : ""}>
           ${d.material?.unit === "m2" && !thicknessEditable ? `<span data-row-quantity-value="${row.id}">${fmt(d.quantity, 4)}</span>` : `
           <div class="qty-entry">
@@ -2419,13 +2460,14 @@
     `);
     container.appendChild(toolbar);
     const deleted = state.catalogueTrash.filter((item) => item.deletedAt + CATALOGUE_RETENTION_MS > Date.now());
-    container.appendChild(el(`<details class="catalogue-section">
+    container.appendChild(el(`<details id="catalogue-trash" class="catalogue-section">
       <summary>${t("catalogueTrash")} (${deleted.length})</summary>
       <p class="hint-text">${t("catalogueTrashHint")}</p>
       ${deleted.map((item) => `<div class="catalogue-section-heading">
         <strong data-no-translate>${escapeHtml(item.title)}</strong>
         <span>${Math.ceil((item.deletedAt + CATALOGUE_RETENTION_MS - Date.now()) / 86400000)} ${t("catalogueDaysLeft")}</span>
         <button type="button" class="btn btn-secondary" data-action="catalogue-restore" data-cat-id="${item.id}">${t("catalogueRestore")}</button>
+        <button type="button" class="btn btn-secondary" data-action="catalogue-purge" data-cat-id="${item.id}">${t("cataloguePurge")}</button>
       </div>`).join("")}</details>`));
     container.appendChild(el(`<label class="catalogue-sort">${t("catalogueOrder")}
       <select id="catalogue-sort">${[
@@ -2748,6 +2790,8 @@
   const COMPARISON_COLORS = ["#2563eb","#00b894","#f59e0b","#8b5cf6","#f43f5e","#06b6d4",
     "#e87917","#d946ef","#10b981","#6366f1","#eab308","#ec4899"];
   const COMPARISON_SHARE_COLORS = { Opaque:"#2563eb", Transparent:"#00b894" };
+  const facadeShareColor = (layer) => layer === "Shading" ? window.calc.categoryColor("Shading")
+    : COMPARISON_SHARE_COLORS[layer] || "#334155";
 
   function comparisonLayerEntries(result, reference, metric) {
     const normalize = (value) => normalizeDatabaseText(value).trim();
@@ -2896,7 +2940,7 @@
     };
     const entries = FACADE_TYPE_ORDER.map((layer) => ({
       label:facadeTypeLabel(layer),value:contribution(result,layer),reference:contribution(reference,layer),
-      color:layer === "Shading" ? window.calc.categoryColor("Shading") : COMPARISON_SHARE_COLORS[layer],
+      color:facadeShareColor(layer),
     }));
     const active = entries.filter((entry) => entry.value !== 0 || Number.isFinite(entry.reference) && entry.reference !== 0);
     return active.length ? active : entries;
@@ -3558,7 +3602,8 @@
     }
 
     const rows = [
-      ...MATERIAL_COLUMNS.map(([key, label]) => [label, typeof m[key] === "number" ? fmt(m[key]) : m[key] ?? "-"]),
+      ...MATERIAL_COLUMNS.map(([key, label]) => [label, key === "materialDetails" ? displayedMaterialDetails(m)
+        : typeof m[key] === "number" ? fmt(m[key]) : m[key] ?? "-"]),
       [t("dbFieldConversion"), (m.conversionNumbers || []).join(", ") || "-"],
     ];
 
@@ -3741,10 +3786,13 @@
     $("#db-results-count", root).textContent = t("dbResults").replace("{count}", rows.length).replace("{total}", state.materials.length);
     tbody.innerHTML = rows.length ? rows.map(({ material: m, index: i }) => `
         <tr>
-          ${MATERIAL_COLUMNS.map(([key, label]) => `<td data-column="${key}"><div class="db-cell${key === "category" && m.category ? " category-swatch" : ""}"${key === "category" && m.category ? ` style="--category-color:${window.calc.categoryColor(m.category)}"` : ""} title="${escapeHtml(m[key] ?? "-")}"
+          ${MATERIAL_COLUMNS.map(([key, label]) => {
+            const value = key === "materialDetails" ? displayedMaterialDetails(m) : m[key];
+            return `<td data-column="${key}"><div class="db-cell${key === "category" && m.category ? " category-swatch" : ""}"${key === "category" && m.category ? ` style="--category-color:${window.calc.categoryColor(m.category)}"` : ""} title="${escapeHtml(value ?? "-")}"
             ${["manufacturer","epdNumber","lookupKey","materialId"].includes(key) ? "data-no-translate" : ""}
-            ${String(m[key] ?? "").length > 80 ? `tabindex="0" aria-label="${escapeHtml(label)} · ${escapeHtml(m.material)}"` : ""}>${key === "material" ? materialClassIcon(materialClass(m), true) : ""}${escapeHtml(typeof m[key] === "number" ? fmt(m[key])
-              : typeof m[key] === "boolean" ? t(m[key] ? "dataYes" : "dataNo") : m[key] ?? "-")}</div></td>`).join("")}
+            ${String(value ?? "").length > 80 ? `tabindex="0" aria-label="${escapeHtml(label)} · ${escapeHtml(m.material)}"` : ""}>${key === "material" ? materialClassIcon(materialClass(m), true) : ""}${escapeHtml(typeof value === "number" ? fmt(value)
+              : typeof value === "boolean" ? t(value ? "dataYes" : "dataNo") : value ?? "-")}</div></td>`;
+          }).join("")}
           <td>
             <button class="btn-icon" data-action="show-info" data-index="${i}" title="${t("dbInfoTitle")}">ℹ</button>
             ${m.assumptionNote ? `<button class="btn-icon" data-action="show-assumption" data-index="${i}" title="${t("assumptionModalTitle")}">?</button>` : ""}
@@ -3754,8 +3802,128 @@
         </tr>`).join("") : `<tr><td colspan="${MATERIAL_COLUMNS.length + 1}">${t("dbNoResults")}</td></tr>`;
   }
 
+  function databaseTreeDiagram(layer) {
+    const root = { label: facadeTypeLabel(layer), color: facadeShareColor(layer), children: new Map() };
+    for (const material of state.materials) {
+      if (material.layer !== layer) continue;
+      let parent = root;
+      for (const field of ["category", "materialType", "material"]) {
+        const value = material[field] || "";
+        if (!parent.children.has(value)) parent.children.set(value, {
+          label: value ? dataText(value) : t("dbTreeUnspecified"), children: new Map(),
+          color: field === "category" ? window.calc.categoryColor(value) : parent.color,
+        });
+        parent = parent.children.get(value);
+      }
+    }
+    if (!root.children.size) return `<p class="hint-text">${t("dbNoResults")}</p>`;
+
+    const nodes = [], links = [];
+    let row = 0;
+    const layout = (node, depth) => {
+      const start = row;
+      const position = { label: node.label, color: node.color, depth, start, end: start };
+      nodes.push(position);
+      const children = [...node.children.values()].sort((a, b) => a.label.localeCompare(b.label, window.i18n.getLang()));
+      if (children.length) {
+        const centers = children.map((child) => layout(child, depth + 1));
+        const center = (start + row) / 2;
+        const x = depth * 250 + 225;
+        centers.forEach((target, index) => {
+          links.push(`<path d="M${x} ${center} C${x + 25} ${center} ${x + 25} ${target} ${x + 50} ${target}" stroke="${children[index].color}" stroke-opacity="${1 - depth * 0.2}" />`);
+        });
+      } else row++;
+      position.end = row;
+      return (start + row) / 2;
+    };
+    layout(root, 0);
+    return `<div class="db-tree-diagram">
+      <svg viewBox="0 0 1000 ${row}" preserveAspectRatio="none" aria-hidden="true" fill="none">${links.join("")}</svg>
+      ${nodes.map(({ label, color, depth, start, end }) => `<div class="db-tree-node db-tree-depth-${depth}"
+        style="grid-column:${depth + 1};grid-row:${start + 1}/${end + 1};--branch-color:${color}">
+        <span>${escapeHtml(label)}</span></div>`).join("")}
+    </div>`;
+  }
+
+  function openDatabaseTrees(trigger) {
+    const layers = uniqueLayers();
+    const dialog = el(`<dialog class="card db-tree-dialog" aria-labelledby="db-tree-title">
+      <div class="modal-header"><h3 id="db-tree-title">${t("dbTreeTitle")}</h3>
+        <button type="button" class="btn-icon" aria-label="${t("convClose")}">&#x2715;</button></div>
+      <p class="hint-text">${t("dbTreeHint")}</p>
+      <div class="db-tree-controls"><label>${t("facadeType")} <select ${layers.length ? "" : "disabled"}>
+        ${layers.map((layer) => `<option value="${escapeHtml(layer)}">${escapeHtml(facadeTypeLabel(layer))}</option>`).join("")}
+      </select></label>
+      <button type="button" class="btn btn-small btn-secondary" data-tree-zoom="out" aria-label="${t("dbTreeZoomOut")}">−</button>
+      <button type="button" class="btn btn-small btn-secondary" data-tree-zoom="fit">${t("dbTreeFit")}</button>
+      <button type="button" class="btn btn-small btn-secondary" data-tree-zoom="in" aria-label="${t("dbTreeZoomIn")}">+</button>
+      </div>
+      <div class="db-tree-scroll" tabindex="0" role="region" aria-label="${t("dbTreeTitle")}"><div class="db-tree-stage"></div></div>
+    </dialog>`);
+    const select = $("select", dialog);
+    const scroll = $(".db-tree-scroll", dialog);
+    const stage = $(".db-tree-stage", scroll);
+    const zoomIn = $('[data-tree-zoom="in"]', dialog);
+    const zoomOut = $('[data-tree-zoom="out"]', dialog);
+    const fitButton = $('[data-tree-zoom="fit"]', dialog);
+    let zoom = 1;
+    const resize = () => {
+      const diagram = $(".db-tree-diagram", stage);
+      for (const button of [zoomIn, zoomOut, fitButton]) button.disabled = !diagram;
+      if (!diagram || !scroll.clientWidth || !scroll.clientHeight) return;
+      const width = diagram.offsetWidth, height = diagram.offsetHeight;
+      const fit = Math.min(1, (scroll.offsetWidth - 2) / width, (scroll.offsetHeight - 2) / height);
+      zoom = Math.min(2 / fit, zoom);
+      const scale = fit * zoom;
+      stage.style.width = `${Math.ceil(width * scale)}px`;
+      stage.style.height = `${Math.ceil(height * scale)}px`;
+      diagram.style.transform = `scale(${scale})`;
+      zoomOut.disabled = zoom === 1;
+      zoomIn.disabled = scale >= 2;
+    };
+    const redraw = () => {
+      stage.removeAttribute("style");
+      stage.innerHTML = databaseTreeDiagram(select.value);
+      zoom = 1;
+      resize();
+      scroll.scrollTop = scroll.scrollLeft = 0;
+    };
+    select.addEventListener("change", redraw);
+    zoomIn.addEventListener("click", () => { zoom *= 1.5; resize(); });
+    zoomOut.addEventListener("click", () => { zoom = Math.max(1, zoom / 1.5); resize(); });
+    scroll.addEventListener("wheel", (event) => {
+      if (!event.deltaY || event.shiftKey || fitButton.disabled) return;
+      event.preventDefault();
+      const before = stage.getBoundingClientRect();
+      const previousZoom = zoom;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroll.clientHeight : 1;
+      zoom = Math.max(1, zoom * Math.exp(Math.max(-1, Math.min(1, -event.deltaY * unit * 0.002))));
+      resize();
+      if (zoom === previousZoom) return;
+      const after = stage.getBoundingClientRect();
+      const ratio = zoom / previousZoom;
+      scroll.scrollLeft += after.left + (event.clientX - before.left) * ratio - event.clientX;
+      scroll.scrollTop += after.top + (event.clientY - before.top) * ratio - event.clientY;
+    }, { passive: false });
+    fitButton.addEventListener("click", () => {
+      zoom = 1;
+      resize();
+      scroll.scrollTop = scroll.scrollLeft = 0;
+    });
+    const observer = new ResizeObserver(resize);
+    $("button", dialog).addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => { observer.disconnect(); dialog.remove(); trigger.focus(); });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    redraw();
+    observer.observe(dialog);
+  }
+
   function renderDatabaseTab() {
     const container = frag();
+    const treeButton = el(`<button type="button" class="btn btn-secondary db-tree-trigger" aria-haspopup="dialog">${t("dbTreeTitle")}</button>`);
+    treeButton.addEventListener("click", () => openDatabaseTrees(treeButton));
+    container.appendChild(treeButton);
     container.appendChild(el(`<section class="db-filter-panel"><div class="db-filters">
       <label>${t("dbSearch")}<input type="search" id="db-search" value="${escapeHtml(state.databaseFilters.search)}" placeholder="${t("dbSearchHint")}"></label>
       ${materialClassFilter("database-material-class", state.databaseFilters.materialClass, true)}
@@ -3982,7 +4150,9 @@
         <h2>${overview.title}</h2>
         <div class="guide-overview-cards">${overview.cards.map(([title,text], index) => `<article class="card">
           <div class="guide-overview-icon">${overviewIcons[index]}</div>
-          <div><h3>${title}</h3><p>${text}</p></div></article>`).join("")}</div>
+          <div><h3>${title}</h3><p>${text}</p>
+            ${index === 0 ? `<button type="button" class="btn btn-small guide-impact-button" data-action="guide-open" data-guide-topic="facade-impact" aria-haspopup="dialog">${overview.impactButton}</button>` : ""}
+          </div></article>`).join("")}</div>
       </section>
       <figure class="card guide-lifecycle">
           <figcaption><h3>${overview.lifecycleTitle}</h3><p>${overview.lifecycleIntro}</p></figcaption>
@@ -4006,6 +4176,7 @@
       <header class="guide-intro">
         <div><h2>${guide.title}</h2><p>${guide.intro}</p></div>
         <div class="guide-actions"><button type="button" class="btn" data-action="guide-catalogue">${guide.catalogue}</button>
+          <a class="btn guide-research" href="assets/memoria-tfm.pdf" target="_blank" rel="noopener noreferrer">${guide.research}</a>
           <button type="button" class="btn btn-secondary" data-action="guide-calculator">${guide.calculator}</button></div>
       </header>
       <div class="guide-workflow">
@@ -4103,7 +4274,9 @@
     const guide = USER_GUIDE[lang];
     const topic = state.guideTopic.startsWith("methodology-") ? methodologySections(lang).find((section) => section.id === state.guideTopic)
       : state.guideTopic.startsWith("contributor-") ? CONTRIBUTOR_GUIDE[lang].steps.find((step) => `contributor-${step.id}` === state.guideTopic)
-      : state.guideTopic === "terms" ? guide.terms : guide.steps.find((step) => step.id === state.guideTopic);
+      : state.guideTopic === "terms" ? guide.terms
+      : state.guideTopic === "facade-impact" ? guide.overview.impact
+      : guide.steps.find((step) => step.id === state.guideTopic);
     if (!topic) throw new Error("Unknown guide topic");
     const overlay = el(`<div class="modal-overlay" id="guide-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
       <section class="modal card guide-modal"><div class="modal-header"><h3 id="guide-modal-title">${escapeHtml(topic.title)}</h3>
@@ -4127,6 +4300,7 @@
     en: {
       title:"Your first façade comparison", intro:"Choose a façade, adjust its layers and compare the results. No life-cycle assessment experience needed.",
       catalogue:"Choose from the catalogue", calculator:"Open the calculator", more:"Show me how",
+      research:"Read the research behind this tool (PDF)",
       overview:{
         title:"Why look at façade carbon early?",
         cards:[
@@ -4134,6 +4308,13 @@
           ["Find where changes matter most","See which materials contribute most, then compare alternatives. Explore less familiar options, including bio-based materials."],
           ["From EPDs to the web","Environmental Product Declarations (EPDs) from databases were compiled in Excel. The data and calculation rules were then brought into VS Code to build this web tool."],
         ],
+        impactButton:"Explore façade carbon impact",
+        impact:{title:"Why façade carbon matters",details:[
+          "Embodied carbon comes from materials and processes such as production, construction, maintenance and end-of-life treatment. Unlike operational carbon, it does not come from the energy used to run the building.",
+          "Embodied carbon can account for around half of a new building’s life-cycle emissions. In office buildings, the façade can account for around 20–30% of embodied carbon. These are indicative estimates: the shares vary by building and assessment scope.",
+          "Early in design, there is more room to change façade systems and materials. Changes generally become harder and costlier once the design is detailed or construction has begun. Comparing alternatives early helps target the layers with the greatest impact.",
+          "Directive (EU) 2024/1275 requires disclosure of life-cycle global warming potential (GWP) in the energy performance certificate from 2028 for new buildings with more than 1,000 m² of useful floor area, and from 2030 for all new buildings. This tool covers only A1–A3, not the full life-cycle GWP required by the directive.",
+        ]},
         lifecycleTitle:"What is a life-cycle assessment (LCA)?",
         lifecycleIntro:"An LCA tracks environmental impacts from raw material extraction to end of life.",
         stages:[["A1–A3","Raw materials, transport to the factory and manufacturing"],["A4–A5","Transport to site and construction"],["B1–B7","Use, maintenance and operating energy and water"],["C1–C4","Demolition, transport, waste processing and disposal"],["D","Potential benefits and loads beyond the life cycle"]],
@@ -4169,12 +4350,14 @@
       terms:{title:"Key concepts",details:[
         "LCA (life-cycle assessment) considers impacts across a product's life. This tool focuses on material production, not a complete building LCA.",
         "EPD (environmental product declaration) is a product's environmental data sheet. Its values refer to a declared amount, such as 1 kg, 1 m³ or 1 m².",
-        "Declared unit: the unit used by that data sheet. Functional unit: the façade area used here to compare your solutions. They are not always the same.",
+        "Declared unit: the quantity of product used as the reference for reporting impacts. It is specified in the product’s EPD.",
+        "Functional unit: a reference that defines a function or performance of the system. It can include physical quantities (m², kg, m³) and/or qualitative aspects (durability, comfort, accessibility). This tool uses 1 m² of façade by default.",
         "The conversion helper connects these units using thickness, density or another required input. For example, 1 m² at 0.10 m thickness contains 0.10 m³ of material."]},
     },
     es: {
       title:"Tu primera comparación de fachadas", intro:"Elige una fachada, ajusta sus capas y compara los resultados. No necesitas experiencia en análisis de ciclo de vida.",
       catalogue:"Elegir en el catálogo", calculator:"Abrir la calculadora", more:"Cómo hacerlo",
+      research:"Leer el trabajo de investigación (PDF)",
       overview:{
         title:"Por qué mirar el carbono de la fachada desde el inicio",
         cards:[
@@ -4182,6 +4365,13 @@
           ["Céntrate en los materiales que más aportan","Identifica las capas con mayor impacto y compara alternativas. Explora también materiales menos conocidos, como los de origen biológico."],
           ["De las DAP a la web","Se recopilaron declaraciones ambientales de producto (DAP o EPD) de distintas bases de datos en Excel. Después, se trasladaron los datos y las reglas de cálculo a VS Code para construir esta web."],
         ],
+        impactButton:"Ver el impacto del carbono en fachadas",
+        impact:{title:"Por qué importa el carbono de la fachada",details:[
+          "El carbono incorporado procede de los materiales y de procesos como la fabricación, la construcción, el mantenimiento y el tratamiento al final de la vida útil. A diferencia del carbono operacional, no procede de la energía consumida para el funcionamiento del edificio.",
+          "En obra nueva, el carbono incorporado puede llegar a representar alrededor de la mitad de las emisiones del ciclo de vida del edificio. En edificios de oficinas, la fachada puede concentrar en torno al 20–30 % del carbono incorporado. Son cifras orientativas: varían según el edificio y el alcance del análisis.",
+          "Al principio del diseño hay más margen para cambiar los sistemas y materiales de fachada. Los cambios suelen ser más difíciles y costosos cuando el diseño está avanzado o la obra ya ha empezado. Comparar alternativas pronto ayuda a priorizar las capas de mayor impacto.",
+          "La Directiva (UE) 2024/1275 exige declarar el potencial de calentamiento global (GWP) del ciclo de vida en el certificado de eficiencia energética: desde 2028 para edificios nuevos con más de 1.000 m² de superficie útil y desde 2030 para todos los edificios nuevos. Esta herramienta solo cubre A1–A3, no el GWP completo que exige la directiva.",
+        ]},
         lifecycleTitle:"¿Qué es un análisis de ciclo de vida (ACV)?",
         lifecycleIntro:"Un ACV estudia los impactos ambientales desde la extracción de materias primas hasta el fin de vida.",
         stages:[["A1–A3","Materias primas, transporte a fábrica y fabricación"],["A4–A5","Transporte a obra y construcción"],["B1–B7","Uso, mantenimiento, consumo de energía y agua"],["C1–C4","Demolición, transporte, tratamiento y eliminación de residuos"],["D","Posibles beneficios y cargas más allá del ciclo de vida"]],
@@ -4217,7 +4407,8 @@
       terms:{title:"Conceptos clave",details:[
         "ACV (análisis de ciclo de vida) considera impactos durante la vida de un producto. Esta herramienta se centra en la producción de materiales, no en un ACV completo del edificio.",
         "EPD o DAP (declaración ambiental de producto) es la ficha de datos ambientales de un producto. Sus valores corresponden a una cantidad declarada, como 1 kg, 1 m³ o 1 m².",
-        "Unidad declarada: la unidad de esa ficha. Unidad funcional: el área de fachada usada aquí para comparar soluciones. No siempre son la misma.",
+        "Unidad declarada: cantidad de producto utilizada como referencia para informar de los impactos. La establece la declaración ambiental de producto (DAP o EPD).",
+        "Unidad funcional: referencia que define una función o prestación del sistema. Puede incluir magnitudes físicas (m², kg, m³) y/o aspectos cualitativos (durabilidad, confort, accesibilidad). Esta herramienta utiliza por defecto 1 m² de fachada.",
         "La ayuda de conversión conecta ambas unidades mediante espesor, densidad u otro dato necesario. Por ejemplo, 1 m² con 0,10 m de espesor contiene 0,10 m³ de material."]},
     },
   };
@@ -4415,7 +4606,7 @@
     Save changes overwrites only unlocked personal solutions. Save as always creates a new ID with a chosen name,
     preserving the source solution; presets and locked entries can only be copied.
     Presets cannot be unlocked, renamed or deleted. Deleted personal solutions remain recoverable in
-    Recently deleted for 10 days in the same browser; expiry uses the original deletion timestamp.
+    Recently deleted for 10 days in the same browser unless permanently deleted there first.
     Percentage bars use (option − reference) / |reference| × 100; zero or unavailable references have no percentage.
     Missing carbon factors are not zero. Only whole-façade U is compared.</p>
     <h3>Carbon score and alternatives</h3>
@@ -4691,7 +4882,7 @@
     desbloqueadas. Guardar como crea un ID nuevo con el nombre elegido, sin alterar el original; las soluciones
     predeterminadas y bloqueadas solo se pueden copiar. Las predeterminadas no se pueden desbloquear,
     renombrar ni eliminar. Las soluciones personales eliminadas se conservan en Eliminadas recientemente
-    durante 10 días en el mismo navegador, contados desde su eliminación.</p>
+    durante 10 días en el mismo navegador, salvo que se eliminen definitivamente desde esa sección.</p>
     <h3>Carbon score y alternativas</h3>
     <p>Carbon score conserva la clasificación cualitativa del Excel; no recalcula un ranking de factores EPD.
     Al seleccionar Alto o Muy alto aparece un aviso; para vidrios, solo aparece con Muy alto.
@@ -5297,6 +5488,12 @@
       if (deleteCatalogue(Number(action.dataset.catId))) render();
     } else if (act === "catalogue-restore") {
       if (restoreCatalogue(Number(action.dataset.catId))) render();
+    } else if (act === "catalogue-purge") {
+      if (permanentlyDeleteCatalogue(Number(action.dataset.catId))) {
+        render();
+        $("#catalogue-trash").open = true;
+        $("#catalogue-trash > summary").focus();
+      }
     } else if (act === "close-material-modal") {
       state.materialModalOpen = false;
       state.editingMaterialIndex = null;

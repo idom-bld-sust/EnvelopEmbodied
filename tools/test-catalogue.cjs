@@ -31,7 +31,7 @@ vm.runInContext(source.replace("\n  init();", `
   window.testApi = {
     state, grandTotals, rowDerived, catalogueMetrics, catalogueAreaSettings, catalogueFamily, CATALOGUE_FAMILIES,
     onSubmit, onChange, mergeBundledCatalogue, saveCatalogue, validateCatalogue, loadCatalogueSolution, renameCatalogue,
-    deleteCatalogue, restoreCatalogue, refreshCatalogueThumbnail, catalogueThumbnail, catalogueThumbnailNote, renderCatalogueGrid,
+    deleteCatalogue, restoreCatalogue, permanentlyDeleteCatalogue, refreshCatalogueThumbnail, catalogueThumbnail, catalogueThumbnailNote, renderCatalogueGrid,
     mergeImportedCatalogue, portableCatalogue, downloadCatalogue,
     createCatalogueFolder, moveCatalogueToFolder, catalogueFolderNames, onCatalogueFolderDrop, updateCatalogueFolder,
   };`), context);
@@ -261,6 +261,29 @@ api.saveCatalogue();
 assert.equal(api.state.catalogueTrash.length, 0);
 assert.ok(!JSON.parse(storage.get("facade-co2-catalogue")).some((entry) => entry.id === recoverable.id));
 context.Date = RealDate;
+{
+  const purgeable = { ...recoverable, id: 987655, imageUrl: "data:image/jpeg;base64,cGhvdG8=" };
+  const retained = { ...recoverable, id: 987656 };
+  assert.equal(api.saveCatalogue([...api.state.catalogue, purgeable, retained]), true);
+  const key = "facade-co2-catalogue";
+  const active = storage.get(key);
+  assert.equal(api.permanentlyDeleteCatalogue(purgeable.id), false, "Only trashed solutions can be purged");
+  assert.equal(storage.get(key), active);
+  assert.equal(api.deleteCatalogue(purgeable.id), true);
+  assert.equal(api.deleteCatalogue(retained.id), true);
+  const before = storage.get(key);
+  allowReplacement = false;
+  assert.equal(api.permanentlyDeleteCatalogue(purgeable.id), false);
+  assert.equal(storage.get(key), before, "Cancellation must preserve the stored solution");
+  allowReplacement = true;
+  assert.equal(api.permanentlyDeleteCatalogue(purgeable.id), true);
+  const after = storage.get(key);
+  assert.ok(after.length < before.length, "Permanent deletion must free storage immediately");
+  assert.deepEqual(JSON.parse(after), JSON.parse(before).filter((entry) => entry.id !== purgeable.id));
+  assert.equal(api.restoreCatalogue(purgeable.id), false);
+  assert.equal(api.restoreCatalogue(retained.id), true);
+  assert.equal(api.saveCatalogue(api.state.catalogue.filter((entry) => entry.id !== retained.id)), true);
+}
 console.log("PASS: catalogue calculations, protected presets, persistent recovery and exact 10-day expiry.");
 api.state.nextRowId = 1000;
 const solution = clone(item);

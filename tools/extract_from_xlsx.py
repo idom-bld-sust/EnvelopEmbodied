@@ -145,6 +145,8 @@ MATERIAL_OVERRIDES = {
         "relevantInfo": "Thickness: 0,018m, Mass per unit: 31,6  kg/m2",
     },
     "O_ML_09": {"editableThickness": True},
+    "O_ML_10": {"reinforcementKgPerM3": 100, "reinforcementGwpPerKg": 1.6},
+    "O_ML_07": {"reinforcementKgPerM3": 100, "reinforcementGwpPerKg": 1.6},
     "O_ML_15": {"conversionNumbers": [1]},
     "O_ML_16": {"conversionNumbers": [1]},
 }

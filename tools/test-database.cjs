@@ -40,7 +40,7 @@ vm.runInContext(source.replace("\n  init();", `
     setRowThickness, setRowConversionInput, conversionValueForRow, updateShadingThicknessResult,
     facadeTypesForRows, facadeSharesForRows, syncFacadeShares, setFacadeShare, onInput,
     solutionRequirementWarnings, requireSolutionSupports, renderFireModal, epdReference, epdModalContent,
-    filteredDatabaseRows, databaseFilterOptions, calculatorMaterialOptions, onChange, onClick, quantityForRow, setFunctionalUnitArea, CONVERSION_DEFS, resetSolution, calculatorWarnings,
+    filteredDatabaseRows, databaseFilterOptions, databaseTreeDiagram, calculatorMaterialOptions, onChange, onClick, quantityForRow, setFunctionalUnitArea, CONVERSION_DEFS, resetSolution, calculatorWarnings,
     methodologySections, renderGuideSteps, USER_GUIDE, CONTRIBUTOR_GUIDE, ASSUMPTIONS_EN, ASSUMPTIONS_ES,
   };`), context);
 const api = context.window.testApi;
@@ -74,6 +74,30 @@ assert.equal(api.fmt(2.925,5),"2.93");
 assert.equal(api.fmt(null),"-");
 assert.equal(api.state.totalFacadeArea, 1);
 api.state.materials = database.materials;
+{
+  const additions = [
+    { layer: "Opaque", category: "Tree category", materialType: "Tree type", material: "New <material>" },
+    { layer: "Shading", category: "Tree category", materialType: "Tree type", material: "Shading material" },
+  ];
+  const [opaque, shading] = additions;
+  assert.doesNotMatch(api.databaseTreeDiagram("Opaque"), /Tree category/);
+  api.state.materials = [...database.materials, ...additions, { ...opaque, country: "France" }];
+  const diagram = api.databaseTreeDiagram("Opaque");
+  assert.equal((diagram.match(/New &lt;material&gt;/g) || []).length, 1);
+  assert.match(diagram, /Tree category[\s\S]+Tree type[\s\S]+New &lt;material&gt;/);
+  assert.doesNotMatch(diagram, /Shading material/);
+  assert.match(api.databaseTreeDiagram(shading.layer), /Shading material/);
+  context.window.calc.setCategoryPalette({ Glazing: "#123456" });
+  const transparent = api.databaseTreeDiagram("Transparent");
+  assert.match(transparent, /db-tree-depth-0"\s+style="[^"]*--branch-color:#00b894/);
+  assert.match(transparent, /db-tree-depth-1"\s+style="[^"]*--branch-color:#123456">\s*<span>Glazing<\/span>/);
+  for (const depth of [2, 3]) {
+    assert.match(transparent, new RegExp(`db-tree-depth-${depth}"\\s+style="[^"]*--branch-color:#123456`));
+  }
+  assert.match(transparent, /db-tree-depth-1"\s+style="[^"]*--branch-color:#426dd9/);
+  context.window.calc.setCategoryPalette({});
+  api.state.materials = database.materials;
+}
 {
   const [typical, lower, bio, pending] = ["Aluminium sandwich panel", "Aluminium composite recycled", "Clay", "Calcium silicate panel"]
     .map((name) => database.materials.find((material) => material.material === name));
@@ -252,7 +276,8 @@ for (const material of database.materials) {
     } else {
       closeQuantity(derived.quantity, expectedPerM2 * area);
       if (material.gwpPerDeclaredUnit == null) assert.equal(derived.gwpA1A3, null);
-      else closeQuantity(derived.gwpA1A3, material.gwpPerDeclaredUnit * expectedPerM2 * area * solidFraction);
+      else closeQuantity(derived.gwpA1A3, material.gwpPerDeclaredUnit * expectedPerM2 * area * solidFraction +
+        (["O_ML_10", "O_ML_07"].includes(material.materialId) ? 160 * expectedPerM2 * area : 0));
       assert.equal(derived.error, null);
     }
   }
@@ -260,6 +285,32 @@ for (const material of database.materials) {
   assert.equal(JSON.stringify(selected), snapshot, "Automatic calculation must not mutate saved/manual quantities");
 }
 assert.equal(automaticCount, database.materials.length, "Every material must have an automatic quantity");
+{
+  const saved = { rows: api.state.rows, facadeShares: api.state.facadeShares,
+    functionalUnitArea: api.state.functionalUnitArea, totalFacadeArea: api.state.totalFacadeArea };
+  const concrete = database.materials.find((material) => material.materialId === "O_ML_10");
+  const glazing = database.materials.find((material) => material.layer === "Transparent" && material.category === "Glazing");
+  const wall = { ...concrete, id: 8998, quantity: null, thickness: 0.3 };
+  const opening = { ...glazing, id: 8999, quantity: 0 };
+  Object.assign(api.state, { rows: [wall, opening], facadeShares: { Opaque: 60, Transparent: 40, Shading: 0 },
+    functionalUnitArea: 2, totalFacadeArea: 50 });
+  const derived = api.rowDerived(wall);
+  closeQuantity(derived.gwpPerDeclaredUnit, 221);
+  closeQuantity(derived.gwpA1A3, (221 + 160) * 0.3 * 2);
+  const openingGwp = api.rowDerived(opening).gwpA1A3 / 2 * 20;
+  closeQuantity(api.grandTotals().project.total - openingGwp, (221 + 160) * 0.3 * 30);
+  wall.quantity = 0;
+  closeQuantity(api.rowDerived(wall).gwpA1A3, 0);
+  const lowCarbon = database.materials.find((material) => material.materialId === "O_ML_07");
+  const legacyRow = { ...lowCarbon, id: 8997, oneClickMaterial: "Pozzolanic cement, CEM IV/B (P) 32.5 N (CEMEX ESPAÑA OPERACIONES S.L.U (ALICANTE))",
+    quantity: 440, conversionInputs: { 3: { density: 2200 } } };
+  const updated = api.rowDerived(legacyRow);
+  assert.equal(updated.material.epdPdf, "EPD/EPD-IES-0006548_003.pdf");
+  closeQuantity(updated.quantity, 0.2);
+  closeQuantity(updated.gwpA1A3, (168 + 160) * 0.2);
+  closeQuantity(api.priceForRow(legacyRow, updated).cost, 154 * 0.2);
+  Object.assign(api.state, saved);
+}
 api.state.functionalUnitArea = 1;
 const autoMaterial = database.materials.find((material) => material.unit === "m3" && material.conversionNumbers.includes(1));
 const autoRow = { ...autoMaterial, id: 9000, quantity: null, conversionInputs: { 1: { thickness: 0.3 } } };
@@ -303,7 +354,8 @@ for (const material of database.materials) {
   row.distance = 100;
   row.transportMode = "legacy";
   const derived = api.rowDerived(row);
-  assert.equal(derived.gwpA1A3, material.gwpPerDeclaredUnit == null ? null : material.gwpPerDeclaredUnit * (material.unit === "m2" ? api.state.functionalUnitArea : 2));
+  assert.equal(derived.gwpA1A3, material.gwpPerDeclaredUnit == null ? null : material.gwpPerDeclaredUnit * (material.unit === "m2" ? api.state.functionalUnitArea : 2) +
+    (["O_ML_10", "O_ML_07"].includes(material.materialId) ? 320 : 0));
   assert.equal(derived.gwpA4, null);
   assert.equal(derived.total, derived.gwpA1A3 || 0);
   select(row, "category", "");
@@ -1267,7 +1319,7 @@ for (const id of ["O_IF_02", "O_IF_07", "O_EF_22", "O_ML_07", "O_TR_02"]) {
   const material = scoredMaterial(id);
   for (const key of ["layer", "category", "materialType"]) carbonRow[key] = material[key];
   api.handleRowFieldChange({ dataset: { row: "9901", field: "material" }, value: String(api.state.materials.indexOf(material)) });
-  assert.equal(api.state.carbonAlertRowId, ["O_IF_02", "O_ML_07"].includes(id) ? 9901 : null, `${material.rank}: selection trigger`);
+  assert.equal(api.state.carbonAlertRowId, id === "O_IF_02" ? 9901 : null, `${material.rank}: selection trigger`);
 }
 console.log("PASS: source Carbon score, same-use alternatives, paints, missing classifications, mixed EPD units, explicit selection lifecycle and voluntary identity-safe replacement.");
 

@@ -36,7 +36,7 @@
       return { value: null, unit: null, error: "priceUnavailable" };
     }
     const text = String(value).trim().replace(/\u00a0/g, " ").replace(/²/g, "2").replace(/³/g, "3");
-    const match = text.match(/^(\d+(?:[.,]\d+)?)\s*(?:€\s*\/\s*([^\s]+))?$/);
+    const match = text.match(/^(\d+(?:[.,]\d+)?)\s*(?:(?:€\s*)?\/\s*([^\s]+))?$/);
     if (!match) return { value: null, unit: null, error: "priceInvalid" };
     const amount = Number(match[1].replace(",", "."));
     const unit = (match[2] || declaredUnit || "").toLowerCase().replace(/\^([23])/, "$1");
